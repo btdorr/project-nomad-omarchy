@@ -37,6 +37,10 @@ UPDATE_SCRIPT_URL="https://raw.githubusercontent.com/Crosstalk-Solutions/project
 script_option_debug='true'
 accepted_terms='false'
 local_ip_address=''
+os_family=''
+os_pretty_name=''
+desktop_user=''
+desktop_home=''
 
 ###################################################################################################################################################################################################
 #                                                                                                                                                                                                 #
@@ -76,14 +80,31 @@ check_is_bash() {
     echo -e "${GREEN}#${RESET} This script is running in bash.\\n"
 }
 
-check_is_debian_based() {
-  if [[ ! -f /etc/debian_version ]]; then
+detect_supported_os() {
+  if [[ ! -f /etc/os-release ]]; then
     header_red
-    echo -e "${RED}#${RESET} This script is designed to run on Debian-based systems only.\\n"
-    echo -e "${RED}#${RESET} Please run this script on a Debian-based system and try again."
+    echo -e "${RED}#${RESET} Unable to detect the operating system because /etc/os-release is missing.\\n"
     exit 1
   fi
-    echo -e "${GREEN}#${RESET} This script is running on a Debian-based system.\\n"
+
+  # shellcheck source=/dev/null
+  . /etc/os-release
+  os_pretty_name="${PRETTY_NAME:-${NAME:-Linux}}"
+  local os_id="${ID:-}"
+  local os_like="${ID_LIKE:-}"
+
+  if [[ -f /etc/debian_version || "${os_id}" =~ ^(debian|ubuntu|linuxmint|pop)$ || "${os_like}" == *debian* || "${os_like}" == *ubuntu* ]]; then
+    os_family='debian'
+  elif [[ "${os_id}" =~ ^(arch|omarchy|endeavouros|manjaro)$ || "${os_like}" == *arch* ]]; then
+    os_family='arch'
+  else
+    header_red
+    echo -e "${RED}#${RESET} Unsupported Linux distribution: ${os_pretty_name}.\\n"
+    echo -e "${RED}#${RESET} Supported families are Debian/Ubuntu and Arch/Omarchy."
+    exit 1
+  fi
+
+  echo -e "${GREEN}#${RESET} Supported OS detected: ${os_pretty_name} (${os_family}).\\n"
 }
 
 check_is_x86_64() {
@@ -114,6 +135,14 @@ ensure_dependencies_installed() {
     missing_deps+=("gpg")
   fi
 
+  if ! command -v lspci &> /dev/null; then
+    if [[ "${os_family}" == 'arch' ]]; then
+      missing_deps+=("pciutils")
+    else
+      missing_deps+=("pciutils")
+    fi
+  fi
+
   # Check for whiptail (used for dialogs, though not currently active)
   # if ! command -v whiptail &> /dev/null; then
   #   missing_deps+=("whiptail")
@@ -121,8 +150,18 @@ ensure_dependencies_installed() {
 
   if [[ ${#missing_deps[@]} -gt 0 ]]; then
     echo -e "${YELLOW}#${RESET} Installing required dependencies: ${missing_deps[*]}...\\n"
-    sudo apt-get update
-    sudo apt-get install -y "${missing_deps[@]}"
+    local packages_to_install=("${missing_deps[@]}")
+    if [[ "${os_family}" == 'arch' ]]; then
+      for i in "${!packages_to_install[@]}"; do
+        if [[ "${packages_to_install[$i]}" == 'gpg' ]]; then
+          packages_to_install[$i]='gnupg'
+        fi
+      done
+      sudo pacman -Syu --needed --noconfirm "${packages_to_install[@]}"
+    else
+      sudo apt-get update
+      sudo apt-get install -y "${packages_to_install[@]}"
+    fi
 
     # Verify installation
     for dep in "${missing_deps[@]}"; do
@@ -159,37 +198,22 @@ generateRandomPass() {
 ensure_docker_installed() {
   if ! command -v docker &> /dev/null; then
     echo -e "${YELLOW}#${RESET} Docker not found. Installing Docker...\\n"
-    
-    # Update package database
-    sudo apt-get update
-    
-    # Install prerequisites
-    sudo apt-get install -y ca-certificates curl
-    
-    # Create directory for keyrings
-    # sudo install -m 0755 -d /etc/apt/keyrings
-    
-    # # Download Docker's official GPG key
-    # sudo curl -fsSL https://download.docker.com/linux/debian/gpg -o /etc/apt/keyrings/docker.asc
-    # sudo chmod a+r /etc/apt/keyrings/docker.asc
 
-    # # Add the repository to Apt sources
-    # echo \
-    #   "deb [arch=$(dpkg --print-architecture) signed-by=/etc/apt/keyrings/docker.asc] https://download.docker.com/linux/debian \
-    #   $(. /etc/os-release && echo "$VERSION_CODENAME") stable" | \
-    #   sudo tee /etc/apt/sources.list.d/docker.list > /dev/null
+    if [[ "${os_family}" == 'arch' ]]; then
+      sudo pacman -Syu --needed --noconfirm docker docker-compose
+    else
+      # Update package database
+      sudo apt-get update
 
-    # # Update the package database with the Docker packages from the newly added repo
-    # sudo apt-get update
+      # Install prerequisites
+      sudo apt-get install -y ca-certificates curl
 
-    # # Install Docker packages
-    # sudo apt-get install -y docker-ce docker-ce-cli containerd.io docker-buildx-plugin docker-compose-plugin
+      # Download the Docker convenience script
+      curl -fsSL https://get.docker.com -o get-docker.sh
 
-    # Download the Docker convenience script
-    curl -fsSL https://get.docker.com -o get-docker.sh
-
-    # Run the Docker installation script
-    sudo sh get-docker.sh
+      # Run the Docker installation script
+      sudo sh get-docker.sh
+    fi
 
     # Check if Docker was installed successfully
     if ! command -v docker &> /dev/null; then
@@ -200,8 +224,14 @@ ensure_docker_installed() {
     echo -e "${GREEN}#${RESET} Docker installation completed.\\n"
   else
     echo -e "${GREEN}#${RESET} Docker is already installed.\\n"
-    
-    # Check if Docker service is running
+  fi
+
+  if command -v systemctl &> /dev/null; then
+    if ! systemctl is-enabled --quiet docker 2>/dev/null; then
+      echo -e "${YELLOW}#${RESET} Enabling Docker to start on boot...\\n"
+      sudo systemctl enable docker >/dev/null 2>&1 || true
+    fi
+
     if ! systemctl is-active --quiet docker; then
       echo -e "${YELLOW}#${RESET} Docker is installed but not running. Attempting to start Docker...\\n"
       sudo systemctl start docker
@@ -220,9 +250,19 @@ ensure_docker_installed() {
 check_docker_compose() {
   # Check if 'docker compose' (v2 plugin) is available
   if ! docker compose version &>/dev/null; then
+    echo -e "${YELLOW}#${RESET} Docker Compose v2 not found. Attempting to install it...\\n"
+    if [[ "${os_family}" == 'arch' ]]; then
+      sudo pacman -Syu --needed --noconfirm docker-compose
+    else
+      sudo apt-get update
+      sudo apt-get install -y docker-compose-plugin
+    fi
+  fi
+
+  if ! docker compose version &>/dev/null; then
     echo -e "${RED}#${RESET} Docker Compose v2 is not installed or not available as a Docker plugin."
     echo -e "${YELLOW}#${RESET} This script requires 'docker compose' (v2), not 'docker-compose' (v1)."
-    echo -e "${YELLOW}#${RESET} Please read the Docker documentation at https://docs.docker.com/compose/install/ for instructions on how to install Docker Compose v2."
+    echo -e "${YELLOW}#${RESET} Please install Docker Compose v2 and run the script again."
     exit 1
   fi
 }
@@ -262,31 +302,41 @@ setup_nvidia_container_toolkit() {
   fi
   
   echo -e "${YELLOW}#${RESET} Installing NVIDIA container toolkit...\\n"
-  
-  # Install dependencies per https://docs.ollama.com/docker - wrapped in error handling
-  if ! curl -fsSL https://nvidia.github.io/libnvidia-container/gpgkey 2>/dev/null | sudo gpg --dearmor -o /usr/share/keyrings/nvidia-container-toolkit-keyring.gpg 2>/dev/null; then
-    echo -e "${YELLOW}#${RESET} Warning: Failed to add NVIDIA container toolkit GPG key. Continuing anyway...\\n"
-    return 0
+
+  if [[ "${os_family}" == 'arch' ]]; then
+    if sudo pacman -Syu --needed --noconfirm nvidia-container-toolkit 2>/dev/null; then
+      echo -e "${GREEN}#${RESET} NVIDIA container toolkit installed successfully.\\n"
+    else
+      echo -e "${YELLOW}#${RESET} Warning: Failed to install nvidia-container-toolkit with pacman. If your Omarchy install needs NVIDIA GPU passthrough, install nvidia-container-toolkit manually and rerun this script. Continuing anyway...\\n"
+      return 0
+    fi
+  else
+
+    # Install dependencies per https://docs.ollama.com/docker - wrapped in error handling
+    if ! curl -fsSL https://nvidia.github.io/libnvidia-container/gpgkey 2>/dev/null | sudo gpg --dearmor -o /usr/share/keyrings/nvidia-container-toolkit-keyring.gpg 2>/dev/null; then
+      echo -e "${YELLOW}#${RESET} Warning: Failed to add NVIDIA container toolkit GPG key. Continuing anyway...\\n"
+      return 0
+    fi
+
+    if ! curl -fsSL https://nvidia.github.io/libnvidia-container/stable/deb/nvidia-container-toolkit.list 2>/dev/null \
+        | sed 's#deb https://#deb [signed-by=/usr/share/keyrings/nvidia-container-toolkit-keyring.gpg] https://#g' \
+        | sudo tee /etc/apt/sources.list.d/nvidia-container-toolkit.list > /dev/null 2>&1; then
+      echo -e "${YELLOW}#${RESET} Warning: Failed to add NVIDIA container toolkit repository. Continuing anyway...\\n"
+      return 0
+    fi
+
+    if ! sudo apt-get update 2>/dev/null; then
+      echo -e "${YELLOW}#${RESET} Warning: Failed to update package list. Continuing anyway...\\n"
+      return 0
+    fi
+
+    if ! sudo apt-get install -y nvidia-container-toolkit 2>/dev/null; then
+      echo -e "${YELLOW}#${RESET} Warning: Failed to install NVIDIA container toolkit. Continuing anyway...\\n"
+      return 0
+    fi
+
+    echo -e "${GREEN}#${RESET} NVIDIA container toolkit installed successfully.\\n"
   fi
-  
-  if ! curl -fsSL https://nvidia.github.io/libnvidia-container/stable/deb/nvidia-container-toolkit.list 2>/dev/null \
-      | sed 's#deb https://#deb [signed-by=/usr/share/keyrings/nvidia-container-toolkit-keyring.gpg] https://#g' \
-      | sudo tee /etc/apt/sources.list.d/nvidia-container-toolkit.list > /dev/null 2>&1; then
-    echo -e "${YELLOW}#${RESET} Warning: Failed to add NVIDIA container toolkit repository. Continuing anyway...\\n"
-    return 0
-  fi
-  
-  if ! sudo apt-get update 2>/dev/null; then
-    echo -e "${YELLOW}#${RESET} Warning: Failed to update package list. Continuing anyway...\\n"
-    return 0
-  fi
-  
-  if ! sudo apt-get install -y nvidia-container-toolkit 2>/dev/null; then
-    echo -e "${YELLOW}#${RESET} Warning: Failed to install NVIDIA container toolkit. Continuing anyway...\\n"
-    return 0
-  fi
-  
-  echo -e "${GREEN}#${RESET} NVIDIA container toolkit installed successfully.\\n"
   
   # Configure Docker to use NVIDIA runtime
   echo -e "${YELLOW}#${RESET} Configuring Docker to use NVIDIA runtime...\\n"
@@ -479,10 +529,100 @@ start_management_containers() {
 }
 
 get_local_ip() {
-  local_ip_address=$(hostname -I | awk '{print $1}')
+  if command -v hostname &> /dev/null; then
+    local_ip_address=$(hostname -I 2>/dev/null | awk '{print $1}')
+  fi
+  if [[ -z "$local_ip_address" ]] && command -v ip &> /dev/null; then
+    local_ip_address=$(ip -o -4 route get 1.1.1.1 2>/dev/null | awk '{for (i=1;i<=NF;i++) if ($i=="src") {print $(i+1); exit}}')
+  fi
   if [[ -z "$local_ip_address" ]]; then
     echo -e "${RED}#${RESET} Unable to determine local IP address. Please check your network configuration."
     exit 1
+  fi
+}
+
+detect_desktop_user() {
+  desktop_user="${SUDO_USER:-$(logname 2>/dev/null || true)}"
+  if [[ -z "${desktop_user}" || "${desktop_user}" == 'root' ]]; then
+    desktop_user="$(whoami)"
+  fi
+
+  desktop_home="$(getent passwd "${desktop_user}" | cut -d: -f6)"
+  if [[ -z "${desktop_home}" ]]; then
+    desktop_home="${HOME}"
+  fi
+}
+
+install_hyprland_frontend_launcher() {
+  detect_desktop_user
+
+  local launcher_dir="${NOMAD_DIR}/bin"
+  local launcher_path="${launcher_dir}/nomad-command-center"
+  sudo mkdir -p "${launcher_dir}"
+
+  sudo tee "${launcher_path}" > /dev/null <<'EOF'
+#!/usr/bin/env bash
+set -euo pipefail
+
+url="${NOMAD_URL:-http://localhost:8080}"
+
+if command -v xdg-open >/dev/null 2>&1; then
+  exec xdg-open "$url"
+fi
+
+for browser in google-chrome-stable chromium firefox brave; do
+  if command -v "$browser" >/dev/null 2>&1; then
+    exec "$browser" "$url"
+  fi
+done
+
+printf 'Project N.O.M.A.D. Command Center: %s\n' "$url"
+printf 'No browser launcher was found. Install xdg-utils or open the URL manually.\n'
+EOF
+  sudo chmod +x "${launcher_path}"
+
+  if [[ "${os_family}" == 'arch' ]] && ! command -v xdg-open &> /dev/null; then
+    echo -e "${YELLOW}#${RESET} Installing xdg-utils so Hyprland/Omarchy can open the Command Center launcher...\\n"
+    sudo pacman -Syu --needed --noconfirm xdg-utils || true
+  fi
+
+  local applications_dir="${desktop_home}/.local/share/applications"
+  sudo -u "${desktop_user}" mkdir -p "${applications_dir}"
+  sudo -u "${desktop_user}" tee "${applications_dir}/project-nomad.desktop" > /dev/null <<EOF
+[Desktop Entry]
+Type=Application
+Name=Project N.O.M.A.D.
+Comment=Open the Project N.O.M.A.D. Command Center
+Exec=${launcher_path}
+Terminal=false
+Categories=Network;Education;
+StartupNotify=false
+EOF
+
+  if [[ -d "${desktop_home}/.config/hypr" ]]; then
+    local hypr_dir="${desktop_home}/.config/hypr"
+    local bindings_file="${hypr_dir}/bindings.conf"
+    local hyprland_file="${hypr_dir}/hyprland.conf"
+
+    sudo -u "${desktop_user}" touch "${bindings_file}"
+    if ! grep -Fq "${launcher_path}" "${bindings_file}" 2>/dev/null; then
+      sudo -u "${desktop_user}" tee -a "${bindings_file}" > /dev/null <<EOF
+
+# Project N.O.M.A.D. Command Center launcher
+bindd = SUPER SHIFT, N, Project N.O.M.A.D., exec, ${launcher_path}
+EOF
+    fi
+
+    if [[ -f "${hyprland_file}" ]] && ! grep -Fq "source = ~/.config/hypr/bindings.conf" "${hyprland_file}" 2>/dev/null; then
+      sudo -u "${desktop_user}" tee -a "${hyprland_file}" > /dev/null <<'EOF'
+
+source = ~/.config/hypr/bindings.conf
+EOF
+    fi
+
+    echo -e "${GREEN}#${RESET} Hyprland launcher installed for ${desktop_user}: SUPER+SHIFT+N opens Project N.O.M.A.D. after Hyprland reloads.\\n"
+  else
+    echo -e "${YELLOW}#${RESET} Hyprland config directory not found for ${desktop_user}; installed the desktop launcher only.\\n"
   fi
 }
 verify_gpu_setup() {
@@ -610,7 +750,7 @@ success_message() {
 ###################################################################################################################################################################################################
 
 # Pre-flight checks
-check_is_debian_based
+detect_supported_os
 check_is_x86_64
 check_is_bash
 check_has_sudo
@@ -629,6 +769,7 @@ download_helper_scripts
 download_management_compose_file
 start_management_containers
 verify_gpu_setup
+install_hyprland_frontend_launcher
 success_message
 
 # free_space_check() {

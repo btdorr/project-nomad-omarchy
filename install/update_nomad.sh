@@ -22,6 +22,13 @@ GRAY_R='\033[39m'
 RED='\033[1;31m' # Light Red.
 GREEN='\033[1;32m' # Light Green.
 
+os_family=''
+os_pretty_name=''
+
+header_red() {
+  echo -e "${RED}#########################################################################${RESET}\\n"
+}
+
 ###################################################################################################################################################################################################
 #                                                                                                                                                                                                 #
 #                                                                                           Functions                                                                                             #
@@ -50,14 +57,31 @@ check_is_bash() {
     echo -e "${GREEN}#${RESET} This script is running in bash.\\n"
 }
 
-check_is_debian_based() {
-  if [[ ! -f /etc/debian_version ]]; then
+detect_supported_os() {
+  if [[ ! -f /etc/os-release ]]; then
     header_red
-    echo -e "${RED}#${RESET} This script is designed to run on Debian-based systems only.\\n"
-    echo -e "${RED}#${RESET} Please run this script on a Debian-based system and try again."
+    echo -e "${RED}#${RESET} Unable to detect the operating system because /etc/os-release is missing.\\n"
     exit 1
   fi
-    echo -e "${GREEN}#${RESET} This script is running on a Debian-based system.\\n"
+
+  # shellcheck source=/dev/null
+  . /etc/os-release
+  os_pretty_name="${PRETTY_NAME:-${NAME:-Linux}}"
+  local os_id="${ID:-}"
+  local os_like="${ID_LIKE:-}"
+
+  if [[ -f /etc/debian_version || "${os_id}" =~ ^(debian|ubuntu|linuxmint|pop)$ || "${os_like}" == *debian* || "${os_like}" == *ubuntu* ]]; then
+    os_family='debian'
+  elif [[ "${os_id}" =~ ^(arch|omarchy|endeavouros|manjaro)$ || "${os_like}" == *arch* ]]; then
+    os_family='arch'
+  else
+    header_red
+    echo -e "${RED}#${RESET} Unsupported Linux distribution: ${os_pretty_name}.\\n"
+    echo -e "${RED}#${RESET} Supported families are Debian/Ubuntu and Arch/Omarchy."
+    exit 1
+  fi
+
+  echo -e "${GREEN}#${RESET} Supported OS detected: ${os_pretty_name} (${os_family}).\\n"
 }
 
 get_update_confirmation(){
@@ -97,9 +121,19 @@ ensure_docker_installed_and_running() {
 check_docker_compose() {
   # Check if 'docker compose' (v2 plugin) is available
   if ! docker compose version &>/dev/null; then
+    echo -e "${YELLOW}#${RESET} Docker Compose v2 not found. Attempting to install it..."
+    if [[ "${os_family}" == 'arch' ]]; then
+      sudo pacman -Syu --needed --noconfirm docker-compose
+    else
+      sudo apt-get update
+      sudo apt-get install -y docker-compose-plugin
+    fi
+  fi
+
+  if ! docker compose version &>/dev/null; then
     echo -e "${RED}#${RESET} Docker Compose v2 is not installed or not available as a Docker plugin."
     echo -e "${YELLOW}#${RESET} This script requires 'docker compose' (v2), not 'docker-compose' (v1)."
-    echo -e "${YELLOW}#${RESET} Please read the Docker documentation at https://docs.docker.com/compose/install/ for instructions on how to install Docker Compose v2."
+    echo -e "${YELLOW}#${RESET} Please install Docker Compose v2 and run the script again."
     exit 1
   fi
 }
@@ -126,7 +160,12 @@ force_recreate() {
 }
 
 get_local_ip() {
-  local_ip_address=$(hostname -I | awk '{print $1}')
+  if command -v hostname &> /dev/null; then
+    local_ip_address=$(hostname -I 2>/dev/null | awk '{print $1}')
+  fi
+  if [[ -z "$local_ip_address" ]] && command -v ip &> /dev/null; then
+    local_ip_address=$(ip -o -4 route get 1.1.1.1 2>/dev/null | awk '{for (i=1;i<=NF;i++) if ($i=="src") {print $(i+1); exit}}')
+  fi
   if [[ -z "$local_ip_address" ]]; then
     echo -e "${RED}#${RESET} Unable to determine local IP address. Please check your network configuration."
     # Don't exit if we can't determine the local IP address, it's not critical for the installation
@@ -136,7 +175,7 @@ get_local_ip() {
 success_message() {
   echo -e "${GREEN}#${RESET} Project N.O.M.A.D installation completed successfully!\\n"
   echo -e "${GREEN}#${RESET} Installation files are located at /opt/project-nomad\\n\n"
-  echo -e "${GREEN}#${RESET} Project N.O.M.A.D's Command Center should automatically start whenever your device reboots. However, if you need to start it manually, you can always do so by running: ${WHITE_R}${nomad_dir}/start_nomad.sh${RESET}\\n"
+  echo -e "${GREEN}#${RESET} Project N.O.M.A.D's Command Center should automatically start whenever your device reboots. However, if you need to start it manually, you can always do so by running: ${WHITE_R}/opt/project-nomad/start_nomad.sh${RESET}\\n"
   echo -e "${GREEN}#${RESET} You can now access the management interface at http://localhost:8080 or http://${local_ip_address}:8080\\n"
   echo -e "${GREEN}#${RESET} Thank you for supporting Project N.O.M.A.D!\\n"
 }
@@ -148,7 +187,7 @@ success_message() {
 ###################################################################################################################################################################################################
 
 # Pre-flight checks
-check_is_debian_based
+detect_supported_os
 check_is_bash
 check_has_sudo
 
